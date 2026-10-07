@@ -23,7 +23,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use of_core::{Graph, GraphError};
-use of_hal::{ChannelControl, ChannelId};
+use of_hal::{Backend, ChannelControl, ChannelId};
 use parking_lot::Mutex;
 
 use crate::engine::{Engine, EngineConfig, Inventory, TickReport};
@@ -53,6 +53,8 @@ enum Command {
     ChannelControls(Sender<Vec<(ChannelId, ChannelControl)>>),
     /// Hand abandoned channels to the device's own control algorithm.
     HandBackToFirmware(Vec<ChannelId>, Sender<Vec<(ChannelId, Result<(), String>)>>),
+    /// Run on different hardware from the next tick. See [`Engine::replace_backend`].
+    ReplaceBackend(Box<dyn Backend>),
 }
 
 /// Handle to a running control loop.
@@ -148,6 +150,11 @@ impl EngineHandle {
 
     pub fn rescan(&self) {
         let _ = self.commands.send(Command::Rescan);
+    }
+
+    /// Run on a different backend, applied between ticks. See [`Engine::replace_backend`].
+    pub fn replace_backend(&self, backend: Box<dyn Backend>) {
+        let _ = self.commands.send(Command::ReplaceBackend(backend));
     }
 
     /// Permit the backend to drive hardware.
@@ -276,6 +283,11 @@ fn run_loop(
                 Ok(Command::Rescan) => {
                     engine.rescan();
                     *published.inventory.lock() = engine.inventory();
+                }
+                Ok(Command::ReplaceBackend(backend)) => {
+                    engine.replace_backend(backend);
+                    *published.inventory.lock() = engine.inventory();
+                    *published.graph.lock() = engine.graph().clone();
                 }
                 Ok(Command::EnableControl) => engine.enable_control(),
                 Ok(Command::ChannelControls(reply)) => {

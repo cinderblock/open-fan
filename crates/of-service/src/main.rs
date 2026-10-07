@@ -84,6 +84,11 @@ fn log_path() -> Option<std::path::PathBuf> {
 fn run_console() -> anyhow::Result<()> {
     tracing::info!("starting in console mode");
     let host = Arc::new(of_service::Host::start());
+    let looking = Arc::clone(&host);
+    std::thread::Builder::new()
+        .name("openfan-hardware".into())
+        .spawn(move || of_service::host::watch_for_hardware(looking))
+        .context("spawning the hardware watcher")?;
     of_service::serve(host).context("serving the editor pipe")?;
     Ok(())
 }
@@ -175,6 +180,14 @@ mod platform {
             .name("openfan-update".into())
             .spawn(move || of_service::host::watch_for_updates(watching))
             .context("spawning the update watcher")?;
+
+        // Hardware that was not reachable at start — usually because this service beat
+        // the PawnIO driver at boot — is picked up here rather than never.
+        let looking = Arc::clone(&host);
+        std::thread::Builder::new()
+            .name("openfan-hardware".into())
+            .spawn(move || of_service::host::watch_for_hardware(looking))
+            .context("spawning the hardware watcher")?;
 
         status_handle.set_service_status(report(ServiceState::Running, Duration::default()))?;
         tracing::info!("running");

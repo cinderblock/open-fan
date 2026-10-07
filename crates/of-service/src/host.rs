@@ -15,6 +15,7 @@ use of_hal::Backend;
 use of_ipc::{ChannelDto, HardwareInventory, SensorDto, SnapshotDto, ValidationError, WireValue};
 use of_rpc::{Request, Response};
 
+use crate::absent::NoHardware;
 use crate::takeover;
 
 /// Everything the service owns.
@@ -23,6 +24,14 @@ use crate::takeover;
 /// reports RUNNING finds a working engine rather than a half-built one.
 pub struct Host {
     pub engine: EngineHandle,
+
+    /// Whether the engine is on real hardware. False means it is on [`NoHardware`] and
+    /// [`watch_for_hardware`] is still looking.
+    hardware: std::sync::atomic::AtomicBool,
+
+    /// Held while looking, so two lookers cannot both swap a backend in.
+    discovering: std::sync::Mutex<()>,
+
     /// The release the last check found, if it was newer than us and installable.
     ///
     /// Held so that "install it" refers to something *we* decided, rather than to
@@ -43,14 +52,44 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 impl Host {
     pub fn start() -> Self {
-        let backend = select_backend();
+        let (backend, hardware) = select_backend();
         tracing::info!(backend = %backend.name(), "starting control loop");
 
         let engine = Engine::new(backend, EngineConfig::default());
         Self {
             engine: EngineHandle::spawn(engine),
+            hardware: std::sync::atomic::AtomicBool::new(hardware),
+            discovering: std::sync::Mutex::new(()),
             update: std::sync::Mutex::new(None),
             autostart: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Whether the engine is running on real hardware.
+    pub fn has_hardware(&self) -> bool {
+        self.hardware.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Look for hardware again, and switch to it if found. Returns whether the engine is
+    /// on real hardware afterwards.
+    pub fn rediscover(&self) -> bool {
+        let _looking = self.discovering.lock().unwrap_or_else(|e| e.into_inner());
+        if self.has_hardware() {
+            return true;
+        }
+
+        match discover_hardware() {
+            Ok(backend) => {
+                tracing::info!(backend = %backend.name(), "hardware appeared; switching to it");
+                self.engine.replace_backend(backend);
+                self.hardware
+                    .store(true, std::sync::atomic::Ordering::Release);
+                true
+            }
+            Err(reason) => {
+                tracing::debug!(%reason, "still no hardware");
+                false
+            }
         }
     }
 
@@ -157,14 +196,22 @@ impl Host {
             // and found nothing, so the module only takes effect once it runs again.
             Request::FetchHardwareModule => match crate::modules::fetch_lpcio() {
                 Ok(path) => {
-                    self.engine.rescan();
-                    Response::Error {
-                        message: format!(
-                            "Installed the hardware module to {}. Restart the OpenFan service \
-                             to use it.",
+                    // Look again straight away: the module is usually the one thing that
+                    // was missing, and there is no reason to wait for the next retry.
+                    let message = if self.rediscover() {
+                        format!(
+                            "Installed the hardware module to {}. OpenFan can now see this \
+                             machine's hardware.",
                             path.display()
-                        ),
-                    }
+                        )
+                    } else {
+                        format!(
+                            "Installed the hardware module to {}, but OpenFan still cannot \
+                             reach the hardware. It will keep looking.",
+                            path.display()
+                        )
+                    };
+                    Response::Error { message }
                 }
                 Err(e) => Response::Error {
                     message: e.to_string(),
@@ -322,7 +369,8 @@ fn inventory_dto(engine: &EngineHandle) -> HardwareInventory {
     let module_missing = driver_present && !crate::modules::lpcio_present();
     if module_missing {
         driver_summary = format!(
-            "{driver_summary} PawnIO is installed but its hardware module is not — PawnIO              ships the driver only. Without it OpenFan cannot see this machine's sensors."
+            "{driver_summary} PawnIO is installed but its hardware module is not — PawnIO \
+             ships the driver only. Without it OpenFan cannot see this machine's sensors."
         );
     }
 
@@ -394,34 +442,79 @@ fn quantity_of(kind: of_hal::SensorKind) -> of_ipc::Quantity {
     }
 }
 
-/// Pick the best backend available on this machine.
-///
-/// Falls back to the simulated thermal plant rather than refusing to start. A service
-/// that runs and can explain why it found no hardware is more useful than one that fails
-/// to start and leaves an event-log entry nobody reads.
-fn select_backend() -> Box<dyn Backend> {
-    if std::env::var("OPENFAN_MOCK").is_ok() {
-        tracing::warn!("OPENFAN_MOCK set; using the simulated backend");
-        return Box::new(of_hal_mock::MockBackend::default());
-    }
-
+/// Look for real hardware once. On failure, why — in words for a person.
+fn discover_hardware() -> Result<Box<dyn Backend>, String> {
     #[cfg(windows)]
     {
         use of_hal::Discovery as _;
 
         match of_hal_pawnio::SuperIoBackend::discover() {
-            Ok(Some(backend)) => {
-                tracing::info!(backend = %backend.name(), "found real hardware");
-                return backend;
-            }
-            Ok(None) => tracing::info!("no supported hardware found; using the simulated backend"),
-            Err(e) => {
-                tracing::warn!(error = %e, "hardware present but unusable; using the simulated backend");
-            }
+            Ok(Some(backend)) => Ok(backend),
+            // "Not installed" and "not loaded yet" look identical from here, and at boot
+            // the second is the common one — which is why this is retried, not final.
+            Ok(None) => Err(
+                "no supported fan controller is reachable; the PawnIO driver \
+                             or its hardware module may not be available yet"
+                    .to_owned(),
+            ),
+            Err(e) => Err(format!("hardware is present but unusable: {e}")),
         }
     }
 
-    Box::new(of_hal_mock::MockBackend::default())
+    #[cfg(not(windows))]
+    {
+        Err("hardware access on this platform is not implemented yet".to_owned())
+    }
+}
+
+/// The backend to start on, and whether it is real hardware.
+///
+/// **Never a simulation in a release build.** A simulated plant answers a hardware
+/// failure with plausible temperatures and a healthy status — the one lie a fan
+/// controller must not tell. It exists for development, behind `OPENFAN_MOCK`, and a
+/// release build cannot reach it at all.
+fn select_backend() -> (Box<dyn Backend>, bool) {
+    #[cfg(debug_assertions)]
+    if std::env::var("OPENFAN_MOCK").is_ok() {
+        tracing::warn!("OPENFAN_MOCK set in a debug build; using the simulated backend");
+        return (Box::new(of_hal_mock::MockBackend::default()), true);
+    }
+
+    match discover_hardware() {
+        Ok(backend) => {
+            tracing::info!(backend = %backend.name(), "found real hardware");
+            (backend, true)
+        }
+        Err(reason) => {
+            tracing::warn!(%reason, "no hardware yet; will keep looking");
+            (Box::new(NoHardware::new(reason)), false)
+        }
+    }
+}
+
+/// Keep looking for hardware while the service is running without any.
+///
+/// The usual reason there is none is timing: at boot this service and the PawnIO driver
+/// start in parallel and nothing orders them, so discovery can run before the driver has
+/// loaded. That is what put every reboot on a simulated plant until this existed.
+///
+/// Why not make the service *depend* on PawnIO instead? Because a machine where PawnIO is
+/// later removed would then not start the service at all, and the editor would lose the
+/// one component able to explain what is missing. Looking again costs nothing: the fans
+/// are on the board's own curve until something takes them, and nothing can take them
+/// without hardware.
+///
+/// Quick at first, because the boot race resolves in seconds; then slower, for a driver
+/// or module installed while the machine is running.
+pub fn watch_for_hardware(host: Arc<Host>) {
+    let mut delay = std::time::Duration::from_secs(2);
+    while !host.has_hardware() {
+        std::thread::sleep(delay);
+        if host.rediscover() {
+            break;
+        }
+        delay = (delay * 2).min(std::time::Duration::from_secs(30));
+    }
 }
 
 /// Look for updates on a schedule, and install them when the user has opted in.

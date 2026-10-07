@@ -373,6 +373,32 @@ impl Engine {
     pub fn acquired_channels(&self) -> &BTreeSet<ChannelId> {
         &self.acquired
     }
+
+    /// Run on a different backend — used when hardware appears after start-up.
+    ///
+    /// Whatever the old backend holds is handed back first, through the same dying breath
+    /// shutdown uses, so a swap can never strand a channel in manual with nothing driving
+    /// it. The current graph is then reinstalled against what the new backend offers.
+    ///
+    /// A freshly discovered backend refuses to drive anything until control is enabled,
+    /// so that reinstall acquires nothing and writes nothing: taking over fans stays a
+    /// separate, explicit act, exactly as it is at start-up.
+    pub fn replace_backend(&mut self, backend: Box<dyn Backend>) {
+        let _ = dying_breath(&self.policy, self.backend.as_mut());
+        self.acquired.clear();
+
+        self.backend = backend;
+        self.rescan();
+
+        self.compiled = None;
+        let graph = std::mem::take(&mut self.graph);
+        if let Err(errors) = self.set_graph(graph.clone()) {
+            // Kept, not discarded: it is the user's configuration, and it may fit once
+            // the hardware it names is reachable.
+            tracing::warn!(?errors, "the running graph does not fit the new backend");
+            self.graph = graph;
+        }
+    }
 }
 
 /// Clamp `dt` into something an integrator can safely consume.
@@ -533,6 +559,78 @@ mod tests {
             e.acquired_channels().is_empty(),
             "a channel with no node responsible for it must be handed back"
         );
+    }
+
+    #[test]
+    fn swapping_the_backend_hands_back_what_the_old_one_held_first() {
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        /// Records every channel released, so the handback is observable.
+        struct Recording {
+            inner: MockBackend,
+            released: Arc<StdMutex<Vec<ChannelId>>>,
+        }
+
+        impl SensorSource for Recording {
+            fn sensors(&self) -> of_hal::Result<Vec<SensorInfo>> {
+                self.inner.sensors()
+            }
+            fn read_all(&mut self) -> of_hal::Result<BTreeMap<SensorId, f64>> {
+                self.inner.read_all()
+            }
+        }
+
+        impl OutputChannel for Recording {
+            fn channels(&self) -> of_hal::Result<Vec<ChannelInfo>> {
+                self.inner.channels()
+            }
+            fn acquire(&mut self, c: &ChannelId) -> of_hal::Result<()> {
+                self.inner.acquire(c)
+            }
+            fn set_duty(&mut self, c: &ChannelId, p: f64) -> of_hal::Result<()> {
+                self.inner.set_duty(c, p)
+            }
+            fn release(&mut self, c: &ChannelId) -> of_hal::Result<()> {
+                self.released.lock().unwrap().push(c.clone());
+                self.inner.release(c)
+            }
+            fn can_restore_firmware_control(&self) -> bool {
+                true
+            }
+        }
+
+        impl Backend for Recording {
+            fn name(&self) -> String {
+                "recording".into()
+            }
+        }
+
+        let released = Arc::new(StdMutex::new(Vec::new()));
+        let mut e = Engine::new(
+            Box::new(Recording {
+                inner: MockBackend::default(),
+                released: Arc::clone(&released),
+            }),
+            EngineConfig::default(),
+        );
+        e.set_graph(graph_for(MockBackend::CHANNEL)).unwrap();
+        assert!(e.acquired_channels().contains(MockBackend::CHANNEL));
+
+        e.replace_backend(Box::new(MockBackend::default()));
+
+        assert!(
+            released
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == MockBackend::CHANNEL),
+            "the old backend must give its channel back before it is dropped"
+        );
+        assert!(
+            e.acquired_channels().contains(MockBackend::CHANNEL),
+            "the graph is reinstalled on the new backend"
+        );
+        assert!(!e.tick(0.1).degraded, "and the engine runs on it");
     }
 
     #[test]

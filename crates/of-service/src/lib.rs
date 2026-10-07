@@ -18,6 +18,7 @@
 //!   means running an installer as LocalSystem, and that capability must never be
 //!   reachable from an unelevated process except through the narrow door this opens.
 
+pub mod absent;
 pub mod host;
 pub mod modules;
 pub mod takeover;

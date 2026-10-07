@@ -2643,7 +2643,6 @@ dependencies = [
  "of-core",
  "of-engine",
  "of-hal",
- "of-hal-mock",
  "of-hal-pawnio",
  "of-ipc",
  "of-rpc",
